@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -13,11 +14,29 @@ import (
 	"github.com/igos-nusantara/lapis/internal/control"
 )
 
+// gamepadErr is the last error syncGamepads reported, so a failure that
+// repeats on every periodic run is logged as a warning only once.
+var gamepadErr struct {
+	sync.Mutex
+	msg string
+}
+
 // syncGamepads asks the control service to hand the host's game
 // controllers to Android.
 func syncGamepads() {
-	if _, err := control.Call(api.Request{Op: api.OpGamepads}); err != nil {
+	_, err := control.Call(api.Request{Op: api.OpGamepads})
+	gamepadErr.Lock()
+	defer gamepadErr.Unlock()
+	switch {
+	case err == nil && gamepadErr.msg != "":
+		slog.Info("game controllers passed to Android again")
+		gamepadErr.msg = ""
+	case err == nil:
+	case err.Error() == gamepadErr.msg:
+		slog.Debug("game controllers not passed to Android", "err", err)
+	default:
 		slog.Warn("game controllers not passed to Android", "err", err)
+		gamepadErr.msg = err.Error()
 	}
 }
 

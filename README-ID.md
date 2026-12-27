@@ -48,6 +48,16 @@ LXC dan tanpa Python**. Sebagai gantinya lapis memakai:
 
 Jalankan `lapis doctor` untuk memeriksa host.
 
+SELinux dalam mode enforcing (Fedora dan host bergaya RHEL lainnya) tidak
+memerlukan pengaturan policy manual. Bila policy yang dimuat menolak binder
+untuk domain container (`unconfined_service_t`), lapis memuat modul policy
+kecil bernama `lapis` dengan `semodule` saat `lapis install` dan setiap kali
+container dijalankan; `lapis uninstall` menghapusnya. `lapis doctor`
+menampilkan baris `selinux`: apakah binder diizinkan atau ditolak (dalam mode
+enforcing Android tidak akan boot), dengan saran menjalankan
+`sudo lapis install` atau menjalankan container. Jalankan sebagai root:
+jika tidak, ia mungkin hanya melaporkan bahwa policy tidak dapat diperiksa.
+
 ## Instalasi
 
 Pilih salah satu:
@@ -195,7 +205,17 @@ systemctl --user restart lapis-session
 
 `libndk` adalah alternatifnya (lebih cepat di AMD), tetapi beberapa aplikasi
 berhenti paksa dengannya; Tokopedia misalnya hanya berjalan dengan
-`libhoudini`. Pasang salah satu saja.
+`libhoudini`. Pasang salah satu saja. (`lapis restart` juga me-restart sesi.)
+
+Pengaturan toko aplikasi seperti "tampilkan aplikasi khusus ARM" saja tidak
+cukup: tanpa lapisan translasi Android tidak bisa menjalankan kode ARM
+aplikasi. Bila `lapis app install` mendapat `INSTALL_FAILED_NO_MATCHING_ABIS`
+dari Android dan belum ada lapisan translasi terpasang, lapis mengatakannya
+dan mencetak perintah di atas. Bila sudah terpasang, lapis meminta Anda
+me-restart Android (`lapis restart`) dan memeriksa bahwa
+`sudo lapis shell getprop ro.product.cpu.abilist` memuat `arm64-v8a`.
+Pemasangan dari dalam Android (Play Store, F-Droid) tetap menampilkan pesan
+galat Android sendiri.
 
 ### Perintah lain
 

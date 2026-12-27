@@ -45,6 +45,15 @@ and no Python**. Instead it works with:
 
 Run `lapis doctor` to check a host.
 
+SELinux in enforcing mode (Fedora and other RHEL-style hosts) needs no manual
+policy work. When the loaded policy denies binder to the container's domain
+(`unconfined_service_t`), lapis loads a small policy module named `lapis` with
+`semodule` during `lapis install` and on every container start;
+`lapis uninstall` removes it. `lapis doctor` shows an `selinux` line: whether
+binder is allowed or denied (in enforcing mode Android will not boot), with a
+hint to run `sudo lapis install` or start the container. Run it as root:
+otherwise it may only report that it cannot check the policy.
+
 ## Install
 
 Pick one:
@@ -189,6 +198,16 @@ systemctl --user restart lapis-session
 
 `libndk` is the alternative (faster on AMD), but some apps abort under it;
 Tokopedia, for example, only starts with `libhoudini`. Install one of the two.
+(`lapis restart` restarts the session too.)
+
+An app store setting such as "show ARM-only apps" is not enough on its own:
+without a translation layer Android cannot run the app's ARM code. When
+`lapis app install` gets Android's `INSTALL_FAILED_NO_MATCHING_ABIS` and no
+translation layer is installed, it says so and prints the commands above. If
+one is installed, it asks you to restart Android (`lapis restart`) and check
+that `sudo lapis shell getprop ro.product.cpu.abilist` lists `arm64-v8a`.
+Installs from inside Android (Play Store, F-Droid) still show Android's own
+error.
 
 ### Other commands
 

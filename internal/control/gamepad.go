@@ -48,17 +48,12 @@ func syncGamepads() error {
 // syncInputDir makes root's dev/input hold the input nodes in want (name to
 // minor), calling allow before creating each.
 func syncInputDir(root *os.File, want map[string]uint32, allow func(name string) error) error {
-	// The container's root owns this tree: never follow its symlinks out
-	// of it.
-	fd, err := unix.Openat2(int(root.Fd()), "dev/input", &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
-	})
+	fd, err := openDirNoFollow(int(root.Fd()), "dev", "input")
 	if errors.Is(err, unix.ENOENT) {
 		return nil // Android's hwcomposer creates it once the display is up
 	}
 	if err != nil {
-		return err
+		return fmt.Errorf("open container /dev/input: %w", err)
 	}
 	dir := os.NewFile(uintptr(fd), "/dev/input")
 	defer dir.Close()
@@ -97,6 +92,27 @@ func syncInputDir(root *os.File, want map[string]uint32, allow func(name string)
 		}
 	}
 	return nil
+}
+
+// openDirNoFollow opens the directory dirfd/names[0]/names[1]/... one
+// component at a time, refusing symlinks: the container's root owns this
+// tree, so nothing may lead out of it. openat2's RESOLVE_NO_SYMLINKS would do
+// the same in one call, but systemd's RestrictSUIDSGID= (set on the control
+// service) makes openat2 fail with ENOSYS, as its seccomp filter cannot read
+// the mode inside struct open_how.
+func openDirNoFollow(dirfd int, names ...string) (int, error) {
+	fd := dirfd
+	for _, name := range names {
+		next, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if fd != dirfd {
+			unix.Close(fd)
+		}
+		if err != nil {
+			return -1, err
+		}
+		fd = next
+	}
+	return fd, nil
 }
 
 // hostGamepads returns the host's game controllers: event node name to

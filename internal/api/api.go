@@ -56,8 +56,8 @@ type Request struct {
 	Package string   `json:"package,omitempty"`
 	Prop    string   `json:"prop,omitempty"`
 	Key     string   `json:"key,omitempty"`
-	// Install: an APK file the caller owns.
-	Path string `json:"path,omitempty"`
+	// Install sends no path: the APK travels as a file descriptor
+	// (SCM_RIGHTS) with the request, opened by the client.
 	// Resize: the size the app's host window should have.
 	ToWidth  int `json:"to_width,omitempty"`
 	ToHeight int `json:"to_height,omitempty"`
