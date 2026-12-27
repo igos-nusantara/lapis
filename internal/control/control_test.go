@@ -3,6 +3,7 @@ package control
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -91,6 +92,37 @@ func TestOpenOwnedAPK(t *testing.T) {
 		if f, _, err := openOwnedAPK(c.path, c.uid); err == nil {
 			f.Close()
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestInstallError(t *testing.T) {
+	const abis = "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, res=-113]"
+	for _, c := range []struct {
+		name, result, translation string
+		want, notWant             []string
+	}{
+		{"other failure", "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]", "",
+			[]string{"install failed: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"}, []string{"extras", "ARM"}},
+		{"no translation", abis, "",
+			[]string{abis, "no ARM translation layer is installed", "sudo lapis extras install libhoudini", "libndk", "lapis restart"}, nil},
+		{"translation installed", abis, "libndk",
+			[]string{abis, "libndk is installed", "lapis restart", "ro.product.cpu.abilist"}, []string{"extras install"}},
+	} {
+		err := installError(c.result, c.translation)
+		if err == nil {
+			t.Fatalf("%s: nil error", c.name)
+		}
+		msg := err.Error()
+		for _, w := range c.want {
+			if !strings.Contains(msg, w) {
+				t.Errorf("%s: %q does not contain %q", c.name, msg, w)
+			}
+		}
+		for _, w := range c.notWant {
+			if strings.Contains(msg, w) {
+				t.Errorf("%s: %q contains %q", c.name, msg, w)
+			}
 		}
 	}
 }

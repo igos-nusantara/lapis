@@ -23,6 +23,7 @@ import (
 	"github.com/igos-nusantara/lapis/internal/compat"
 	"github.com/igos-nusantara/lapis/internal/config"
 	"github.com/igos-nusantara/lapis/internal/container"
+	"github.com/igos-nusantara/lapis/internal/extras"
 	"github.com/igos-nusantara/lapis/internal/paths"
 	"github.com/igos-nusantara/lapis/internal/sysutil"
 )
@@ -398,9 +399,29 @@ func installAPK(s *api.Session, cred *unix.Ucred, path string) error {
 		if result == "" && err != nil {
 			result = err.Error()
 		}
-		return fmt.Errorf("install failed: %s", result)
+		return installError(result, extras.InstalledTranslation())
 	}
 	return nil
+}
+
+// installError explains a failed install. Android's own message for an
+// ARM-only APK on an x86 host (INSTALL_FAILED_NO_MATCHING_ABIS) does not
+// say that an ARM translation layer is what is missing, so name it and
+// the command that installs it.
+func installError(result, translation string) error {
+	if !strings.Contains(result, "INSTALL_FAILED_NO_MATCHING_ABIS") {
+		return fmt.Errorf("install failed: %s", result)
+	}
+	if translation == "" {
+		return fmt.Errorf("install failed: %s\n"+
+			"The app has native code only for ARM and no ARM translation layer is installed. Install one, then restart Android:\n"+
+			"  sudo lapis extras install %s   (or libndk, faster on AMD CPUs but runs fewer apps)\n"+
+			"  lapis restart", result, extras.DefaultTranslation)
+	}
+	return fmt.Errorf("install failed: %s\n"+
+		"The app has native code only for ARM, but Android does not offer ARM ABIs although %s is installed. "+
+		"Restart Android so it picks up the translation layer (lapis restart), "+
+		"then check that `sudo lapis shell getprop ro.product.cpu.abilist` lists arm64-v8a.", result, translation)
 }
 
 func uninstall(s *api.Session, pkg string) error {

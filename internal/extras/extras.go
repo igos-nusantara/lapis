@@ -125,6 +125,28 @@ func Installed() []string {
 	return out
 }
 
+// DefaultTranslation is the ARM translation layer to suggest: it runs the
+// most apps (libndk aborts on some, e.g. Tokopedia).
+const DefaultTranslation = "libhoudini"
+
+// InstalledTranslation returns the installed ARM translation layer, or ""
+// when there is none. Every catalog entry is one, and Install allows only
+// one at a time.
+func InstalledTranslation() string {
+	return translationIn(Installed())
+}
+
+func translationIn(installed []string) string {
+	for _, id := range installed {
+		for _, e := range Catalog {
+			if e.ID == id {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
 // Install downloads, verifies and unpacks an extra into the overlay and
 // adds its properties. It takes effect on the next container start.
 func Install(id string, progress io.Writer) error {
