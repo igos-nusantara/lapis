@@ -7,9 +7,10 @@
 # test/e2e/work/igos/. The live image has sshd enabled but its user has an
 # empty password, so a root SSH key is handed in as a systemd credential over
 # SMBIOS (ssh.authorized_keys.root, installed by tmpfiles' provision.conf).
-# The default -vga std has no render node, so Android renders in software:
-# a virtio-gpu without virgl gives a render node minigbm cannot allocate
-# on, and SurfaceFlinger crash-loops ("output buffer not gpu writeable").
+# The default -vga std has no render node, so Android renders in software.
+# IGOS_VGA=virtio gives a virtio-gpu without virgl (no 3D): lapis detects it
+# and falls back to software rendering too, Android boots, and `lapis
+# doctor` warns "virtio-gpu without 3D".
 # Needs /dev/kvm (via `sudo -g kvm` when the user is not in group kvm).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
