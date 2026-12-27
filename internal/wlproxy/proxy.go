@@ -643,7 +643,14 @@ func (c *conn) dropSubsurface(id uint32) {
 // repeated one makes some compositors re-layout or re-configure the window.
 // Called with c.mu held.
 func (c *conn) setGeometry(xdg uint32, r rect) [][]byte {
-	c.sent[xdg] = r
+	if old, ok := c.sent[xdg]; !ok || old != r {
+		// A pending resize waits for the geometry (fire bails while it is
+		// unknown), so schedule it even when the wire message is dropped
+		// below: the first layer extent can equal the pass-through
+		// geometry, e.g. a full-screen layer at 0,0.
+		c.sent[xdg] = r
+		c.schedule(xdg)
+	}
 	if a := c.asked[xdg]; a != nil && near(Size{r.w, r.h}, a.want) {
 		a.honored = true
 	}
@@ -652,7 +659,6 @@ func (c *conn) setGeometry(xdg uint32, r rect) [][]byte {
 	}
 	c.onServer[xdg] = r
 	c.remember(xdg, r)
-	c.schedule(xdg)
 	return [][]byte{message(xdg, 3, r.x, r.y, r.w, r.h)}
 }
 

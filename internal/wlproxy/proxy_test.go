@@ -451,3 +451,44 @@ func TestSettledSizeNotAsked(t *testing.T) {
 		t.Fatal("asked for the current size")
 	}
 }
+
+// A configure that arrives before the first buffer must still be applied
+// when the first layer extent equals the pass-through geometry (a
+// full-screen layer at 0,0), even though no set_window_geometry goes out.
+func TestPendingResizeAppliedWhenGeometryUnchanged(t *testing.T) {
+	calls := make(chan [2]Size, 2)
+	c := newConn(isApp)
+	c.resize = func(_ string, cur, want Size) { calls <- [2]Size{cur, want} }
+	for _, m := range [][]byte{
+		enc(1, 1, uint32(2)),
+		enc(2, 0, 1, "wl_compositor", 4, uint32(3)),
+		enc(2, 0, 2, "wl_subcompositor", 1, uint32(4)),
+		enc(2, 0, 3, "wp_viewporter", 1, uint32(5)),
+		enc(2, 0, 4, "xdg_wm_base", 2, uint32(6)),
+		enc(3, 0, uint32(10)),
+		enc(6, 2, uint32(11), uint32(10)),
+		enc(11, 1, uint32(12)),
+		enc(12, 3, "android.org.example"),
+	} {
+		c.request(m)
+	}
+	c.event(enc(12, 0, int32(1920), int32(1080), uint32(0))) // e.g. maximized
+	c.request(enc(11, 3, int32(0), int32(0), int32(1280), int32(800)))
+	// The configure's timer fires before the first buffer and finds no
+	// geometry yet.
+	time.Sleep(2 * resizeDelay)
+	layer(c, 40, 0, 0, 1280, 800)
+	for _, m := range c.request(enc(10, 6)) {
+		if op := le.Uint32(m[4:]) & 0xffff; le.Uint32(m) == 11 && op == 3 {
+			t.Fatalf("unchanged geometry resent: %+v", geometryOf(m))
+		}
+	}
+	select {
+	case got := <-calls:
+		if got != [2]Size{{1280, 800}, {1920, 1080}} {
+			t.Fatalf("resize call %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending resize lost")
+	}
+}
