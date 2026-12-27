@@ -40,7 +40,8 @@ func enc(id uint32, op uint16, vals ...any) []byte {
 func isApp(id string) bool { return strings.HasPrefix(id, "android.") }
 
 // window sets up registry objects, a window surface (10) with an xdg
-// surface (11) and toplevel (12), and one layer subsurface.
+// surface (11) and toplevel (12), and one layer subsurface (surface 20)
+// with a buffer, committed; it shows once the window surface commits.
 func window(t *testing.T, c *conn, appID string) {
 	t.Helper()
 	for _, m := range [][]byte{
@@ -58,6 +59,8 @@ func window(t *testing.T, c *conn, appID string) {
 		enc(5, 1, uint32(22), uint32(20)),             // viewport for 20
 		enc(21, 1, int32(435), int32(27)),             // set_position
 		enc(22, 2, int32(406), int32(722)),            // set_destination
+		enc(20, 1, uint32(30), int32(0), int32(0)),    // attach buffer 30
+		enc(20, 6), // commit (cached: synchronized)
 	} {
 		c.request(m)
 	}
@@ -72,15 +75,27 @@ func TestGeometryFollowsLayers(t *testing.T) {
 	c := newConn(isApp)
 	window(t, c, "android.org.example")
 
-	// hwcomposer's own full-display geometry becomes the app's extent.
+	// Before the window's first commit the layer is not shown yet, so
+	// hwcomposer's full-display geometry passes.
 	out := c.request(enc(11, 3, int32(0), int32(0), int32(1280), int32(800)))
-	if len(out) != 1 || geometryOf(out[0]) != (rect{435, 27, 406, 722}) {
+	if len(out) != 1 || geometryOf(out[0]) != (rect{0, 0, 1280, 800}) {
 		t.Fatalf("geometry = %+v", geometryOf(out[0]))
+	}
+	// The commit shows the layer: its extent goes out before the commit.
+	out = c.request(enc(10, 6))
+	if len(out) != 2 || geometryOf(out[0]) != (rect{435, 27, 406, 722}) {
+		t.Fatalf("first commit: %d messages", len(out))
+	}
+	// hwcomposer's own full-display geometry becomes the app's extent, which
+	// the compositor already has.
+	if out = c.request(enc(11, 3, int32(0), int32(0), int32(1280), int32(800))); len(out) != 0 {
+		t.Fatalf("repeated geometry sent: %+v", geometryOf(out[0]))
 	}
 
 	// Moving the layer injects a new geometry before the commit.
 	c.request(enc(21, 1, int32(0), int32(28)))
 	c.request(enc(22, 2, int32(1280), int32(752)))
+	c.request(enc(20, 6))
 	out = c.request(enc(10, 6))
 	if len(out) != 2 {
 		t.Fatalf("expected injected geometry before commit, got %d messages", len(out))
@@ -204,7 +219,7 @@ func TestResizeFollowsCompositor(t *testing.T) {
 	c := newConn(isApp)
 	c.resize = func(app string, cur, want Size) { calls <- call{app, cur, want} }
 	window(t, c, "android.org.example")
-	c.request(enc(11, 3, int32(0), int32(0), int32(1280), int32(800))) // geometry known
+	c.request(enc(10, 6)) // geometry known
 
 	// A floating WM's placeholder size is ignored.
 	c.event(enc(12, 0, int32(75), int32(50), uint32(0)))
@@ -289,5 +304,150 @@ func TestGeometryEchoIsNotAResize(t *testing.T) {
 	case w := <-calls:
 		t.Fatalf("echo of the initial geometry taken as resize to %+v", w)
 	case <-time.After(500 * time.Millisecond):
+	}
+}
+
+// layer adds a committed layer subsurface (surface sid, subsurface sid+1,
+// viewport sid+2) to window surface 10.
+func layer(c *conn, sid uint32, x, y, w, h int32) {
+	for _, m := range [][]byte{
+		enc(3, 0, sid),
+		enc(4, 1, sid+1, sid, uint32(10)),
+		enc(5, 1, sid+2, sid),
+		enc(sid+1, 1, x, y),
+		enc(sid+2, 2, w, h),
+		enc(sid, 1, uint32(99), int32(0), int32(0)),
+		enc(sid, 6),
+	} {
+		c.request(m)
+	}
+}
+
+func TestHiddenLayerIgnored(t *testing.T) {
+	c := newConn(isApp)
+	window(t, c, "android.org.example")
+	layer(c, 40, 0, 0, 1280, 800) // e.g. a full-screen layer
+	out := c.request(enc(10, 6))
+	if len(out) != 2 || geometryOf(out[0]) != (rect{0, 0, 1280, 800}) {
+		t.Fatalf("both layers: %d messages", len(out))
+	}
+	// hwcomposer hides it by attaching a null buffer.
+	c.request(enc(40, 1, uint32(0), int32(0), int32(0)))
+	c.request(enc(40, 6))
+	out = c.request(enc(10, 6))
+	if len(out) != 2 || geometryOf(out[0]) != (rect{435, 27, 406, 722}) {
+		t.Fatalf("hidden layer counted: %d messages", len(out))
+	}
+	// Frames with nothing changed send no geometry.
+	for range 3 {
+		c.request(enc(40, 6))
+		if out = c.request(enc(10, 6)); len(out) != 1 {
+			t.Fatalf("geometry resent on an unchanged frame")
+		}
+	}
+}
+
+func TestLayerStateDoubleBuffered(t *testing.T) {
+	c := newConn(isApp)
+	window(t, c, "android.org.example")
+	c.request(enc(10, 6))
+	// Position and destination sent but not yet committed: no change.
+	c.request(enc(21, 1, int32(0), int32(0)))
+	c.request(enc(22, 2, int32(640), int32(400)))
+	if out := c.request(enc(10, 6)); len(out) != 2 || geometryOf(out[0]) != (rect{0, 0, 406, 722}) {
+		// The position is the parent's state and applies now; the
+		// destination waits for the layer's own commit.
+		t.Fatalf("parent commit: %d messages %+v", len(out), geometryOf(out[0]))
+	}
+	// The layer commits: synchronized, so it shows on the parent's commit.
+	if out := c.request(enc(20, 6)); len(out) != 1 {
+		t.Fatalf("layer commit changed the geometry")
+	}
+	if out := c.request(enc(10, 6)); len(out) != 2 || geometryOf(out[0]) != (rect{0, 0, 640, 400}) {
+		t.Fatalf("after both commits: %d messages", len(out))
+	}
+	// A desynchronized layer's state applies on its own commit.
+	c.request(enc(21, 5))
+	c.request(enc(22, 2, int32(320), int32(200)))
+	c.request(enc(20, 6))
+	if out := c.request(enc(10, 6)); len(out) != 2 || geometryOf(out[0]) != (rect{0, 0, 320, 200}) {
+		t.Fatalf("desynchronized layer: %d messages", len(out))
+	}
+}
+
+// fakeClock replaces now for a test.
+func fakeClock(t *testing.T) *time.Time {
+	t.Helper()
+	clock := time.Now()
+	now = func() time.Time { return clock }
+	t.Cleanup(func() { now = time.Now })
+	return &clock
+}
+
+func TestDeclinedResizeNotRepeated(t *testing.T) {
+	clock := fakeClock(t)
+	c := newConn(isApp)
+	window(t, c, "android.org.example")
+	c.request(enc(10, 6)) // geometry 406x722
+	cur := Size{406, 722}
+	want := Size{1920, 1080} // maximized
+
+	if !c.shouldAsk(11, cur, want) {
+		t.Fatal("first request not sent")
+	}
+	// The game keeps its size; the compositor sends the maximized size again.
+	for range 5 {
+		*clock = clock.Add(time.Second)
+		if c.shouldAsk(11, cur, want) {
+			t.Fatal("declined size asked for again")
+		}
+	}
+	// After the backoff it is tried once more.
+	*clock = clock.Add(declineBackoff)
+	if !c.shouldAsk(11, cur, want) {
+		t.Fatal("not retried after the backoff")
+	}
+	// A different size is asked for at once.
+	if !c.shouldAsk(11, cur, Size{1280, 720}) {
+		t.Fatal("new size not requested")
+	}
+	// So is going back to the first one.
+	if !c.shouldAsk(11, cur, want) {
+		t.Fatal("changed size not requested")
+	}
+}
+
+func TestHonoredResizeLoopCapped(t *testing.T) {
+	clock := fakeClock(t)
+	c := newConn(isApp)
+	window(t, c, "android.org.example")
+	c.request(enc(10, 6))
+	cur, want := Size{406, 722}, Size{1280, 800}
+	asks := 0
+	for range 10 {
+		*clock = clock.Add(time.Second)
+		if c.shouldAsk(11, cur, want) {
+			asks++
+		}
+		// The app takes the size, then reverts it.
+		c.setGeometry(11, rect{0, 0, want.W, want.H})
+		c.setGeometry(11, rect{0, 0, cur.W, cur.H})
+	}
+	if asks != maxRepeats {
+		t.Fatalf("asked %d times, want %d", asks, maxRepeats)
+	}
+	*clock = clock.Add(repeatWindow)
+	if !c.shouldAsk(11, cur, want) {
+		t.Fatal("not retried after the repeat window")
+	}
+}
+
+func TestSettledSizeNotAsked(t *testing.T) {
+	fakeClock(t)
+	c := newConn(isApp)
+	window(t, c, "android.org.example")
+	c.request(enc(10, 6))
+	if c.shouldAsk(11, Size{406, 722}, Size{408, 720}) {
+		t.Fatal("asked for the current size")
 	}
 }

@@ -81,7 +81,19 @@ const (
 	// Compositors answer a new window geometry with a configure of the
 	// same size; such echoes within this window are not resize requests.
 	echoWindow = 1500 * time.Millisecond
+	// A size Android did not take is not asked for again this soon:
+	// fixed-size and size-compat games keep their size, and a maximized
+	// window's compositor re-sends its size on every new geometry, so
+	// asking again makes the game recreate its surface over and over.
+	declineBackoff = 10 * time.Second
+	// Even sizes Android takes are asked for at most this often per
+	// window: an app that takes a size and then reverts it would loop too.
+	maxRepeats   = 3
+	repeatWindow = time.Minute
 )
+
+// now is time.Now; tests replace it.
+var now = time.Now
 
 type sentSize struct {
 	size Size
@@ -122,26 +134,79 @@ type rect struct{ x, y, w, h int32 }
 
 type subsurface struct{ surface, parent uint32 }
 
+// layerState is the committed state of a surface the window geometry
+// depends on.
+type layerState struct {
+	buffer  bool // a non-null buffer is attached
+	hasDest bool // the viewport has a destination size
+	dest    size
+}
+
+// pendingState is surface state sent but not yet committed (or, for a
+// synchronized subsurface, committed but waiting for its parent's commit).
+type pendingState struct {
+	bufferSet, buffer bool
+	destSet, hasDest  bool
+	dest              size
+}
+
+func (p *pendingState) merge(q *pendingState) {
+	if q.bufferSet {
+		p.bufferSet, p.buffer = true, q.buffer
+	}
+	if q.destSet {
+		p.destSet, p.hasDest, p.dest = true, q.hasDest, q.dest
+	}
+}
+
+func (l *layerState) apply(p *pendingState) {
+	if p == nil {
+		return
+	}
+	if p.bufferSet {
+		l.buffer = p.buffer
+	}
+	if p.destSet {
+		l.hasDest, l.dest = p.hasDest, p.dest
+	}
+}
+
+// ask is the last size requested from Android for a window.
+type ask struct {
+	want          Size
+	first, last   time.Time
+	count         int
+	honored       bool // the window reached want since the last request
+	loggedSkipped bool
+}
+
 // conn holds the object state of one client connection.
 type conn struct {
 	isApp  IsAppWindow
 	resize ResizeFunc
 
 	mu          sync.Mutex
-	iface       map[uint32]string     // client object id -> interface
-	subsurfaces map[uint32]subsurface // wl_subsurface id
-	position    map[uint32]point      // wl_subsurface id -> position
-	viewportOf  map[uint32]uint32     // wp_viewport id -> wl_surface id
-	destination map[uint32]size       // wl_surface id -> viewport destination
-	xdgOf       map[uint32]uint32     // wl_surface id -> xdg_surface id
-	surfaceOf   map[uint32]uint32     // xdg_surface id -> wl_surface id
-	toplevelOf  map[uint32]uint32     // xdg_toplevel id -> xdg_surface id
-	appWindow   map[uint32]bool       // xdg_surface id -> is an app window
-	sent        map[uint32]rect       // xdg_surface id -> geometry last sent
-	appIDOf     map[uint32]string     // xdg_surface id -> app id
-	want        map[uint32]Size       // xdg_surface id -> size the compositor asked for
-	pending     map[uint32]bool       // xdg_surface id -> want not yet acted on
-	recent      map[uint32][]sentSize // xdg_surface id -> geometries sent lately
+	iface       map[uint32]string        // client object id -> interface
+	subsurfaces map[uint32]subsurface    // wl_subsurface id
+	subOf       map[uint32]uint32        // wl_surface id -> its wl_subsurface id
+	desync      map[uint32]bool          // wl_subsurface id -> desynchronized
+	position    map[uint32]point         // wl_subsurface id -> committed position
+	posPending  map[uint32]point         // wl_subsurface id -> position for the parent's next commit
+	viewportOf  map[uint32]uint32        // wp_viewport id -> wl_surface id
+	layer       map[uint32]layerState    // wl_surface id -> committed state
+	pend        map[uint32]*pendingState // wl_surface id -> state not yet committed
+	cached      map[uint32]*pendingState // wl_surface id -> committed, waiting for the parent (synchronized subsurface)
+	xdgOf       map[uint32]uint32        // wl_surface id -> xdg_surface id
+	surfaceOf   map[uint32]uint32        // xdg_surface id -> wl_surface id
+	toplevelOf  map[uint32]uint32        // xdg_toplevel id -> xdg_surface id
+	appWindow   map[uint32]bool          // xdg_surface id -> is an app window
+	sent        map[uint32]rect          // xdg_surface id -> app geometry last computed
+	onServer    map[uint32]rect          // xdg_surface id -> geometry the compositor last got
+	appIDOf     map[uint32]string        // xdg_surface id -> app id
+	want        map[uint32]Size          // xdg_surface id -> size the compositor asked for
+	pending     map[uint32]bool          // xdg_surface id -> want not yet acted on
+	recent      map[uint32][]sentSize    // xdg_surface id -> geometries sent lately
+	asked       map[uint32]*ask          // xdg_surface id -> last size asked of Android
 	timers      map[uint32]*time.Timer
 }
 
@@ -150,18 +215,25 @@ func newConn(isApp IsAppWindow) *conn {
 		isApp:       isApp,
 		iface:       map[uint32]string{displayID: "wl_display"},
 		subsurfaces: map[uint32]subsurface{},
+		subOf:       map[uint32]uint32{},
+		desync:      map[uint32]bool{},
 		position:    map[uint32]point{},
+		posPending:  map[uint32]point{},
 		viewportOf:  map[uint32]uint32{},
-		destination: map[uint32]size{},
+		layer:       map[uint32]layerState{},
+		pend:        map[uint32]*pendingState{},
+		cached:      map[uint32]*pendingState{},
 		xdgOf:       map[uint32]uint32{},
 		surfaceOf:   map[uint32]uint32{},
 		toplevelOf:  map[uint32]uint32{},
 		appWindow:   map[uint32]bool{},
 		sent:        map[uint32]rect{},
+		onServer:    map[uint32]rect{},
 		appIDOf:     map[uint32]string{},
 		want:        map[uint32]Size{},
 		pending:     map[uint32]bool{},
 		recent:      map[uint32][]sentSize{},
+		asked:       map[uint32]*ask{},
 		timers:      map[uint32]*time.Timer{},
 	}
 }
@@ -337,18 +409,22 @@ func (c *conn) request(msg []byte) [][]byte {
 			if a.ok {
 				c.iface[newID] = ifSubsurface
 				c.subsurfaces[newID] = subsurface{surface, parent}
+				c.subOf[surface] = newID
 			}
 		}
 	case ifSubsurface:
 		switch op {
-		case 0: // destroy
-			delete(c.subsurfaces, id)
-			delete(c.position, id)
-		case 1: // set_position
+		case 0: // destroy (takes effect at once)
+			c.dropSubsurface(id)
+		case 1: // set_position: applied on the parent's next commit
 			x, y := a.i32(), a.i32()
 			if a.ok {
-				c.position[id] = point{x, y}
+				c.posPending[id] = point{x, y}
 			}
+		case 4: // set_sync
+			delete(c.desync, id)
+		case 5: // set_desync
+			c.desync[id] = true
 		}
 	case ifViewporter:
 		if op == 1 { // get_viewport(new_id, surface)
@@ -360,13 +436,17 @@ func (c *conn) request(msg []byte) [][]byte {
 		}
 	case ifViewport:
 		switch op {
-		case 0: // destroy
-			delete(c.destination, c.viewportOf[id])
+		case 0: // destroy: the surface loses its destination on its next commit
+			if s, ok := c.viewportOf[id]; ok {
+				p := c.pendingOf(s)
+				p.destSet, p.hasDest = true, false
+			}
 			delete(c.viewportOf, id)
-		case 2: // set_destination
+		case 2: // set_destination: applied on the surface's next commit
 			w, h := a.i32(), a.i32()
-			if a.ok {
-				c.destination[c.viewportOf[id]] = size{w, h}
+			if s, ok := c.viewportOf[id]; ok && a.ok {
+				p := c.pendingOf(s)
+				p.destSet, p.hasDest, p.dest = true, w > 0 && h > 0, size{w, h}
 			}
 		}
 	case ifWmBase:
@@ -388,16 +468,13 @@ func (c *conn) request(msg []byte) [][]byte {
 		case 3: // set_window_geometry: use the layers' extent for app windows
 			if c.appWindow[id] {
 				if r, ok := c.bounds(c.surfaceOf[id]); ok {
-					c.sent[id] = r
-					c.remember(id, r)
-					c.schedule(id)
-					return [][]byte{message(id, 3, r.x, r.y, r.w, r.h)}
+					return c.setGeometry(id, r)
 				}
 				// No layers yet: the display-sized geometry goes out as is;
 				// remember it so its echo is not taken for a resize.
-				a.u32()
-				a.u32()
+				x, y := a.i32(), a.i32()
 				if w, h := a.i32(), a.i32(); a.ok {
+					c.onServer[id] = rect{x, y, w, h}
 					c.remember(id, rect{0, 0, w, h})
 				}
 			}
@@ -413,13 +490,17 @@ func (c *conn) request(msg []byte) [][]byte {
 			}
 		}
 	case ifSurface:
-		if op == 6 { // commit: keep the geometry in step with the layers
+		switch op {
+		case 1: // attach(buffer, x, y): a null buffer hides the layer
+			if buf := a.u32(); a.ok {
+				p := c.pendingOf(id)
+				p.bufferSet, p.buffer = true, buf != 0
+			}
+		case 6: // commit: keep the geometry in step with the layers
+			c.commit(id)
 			if xdg, ok := c.xdgOf[id]; ok && c.appWindow[xdg] {
-				if r, ok := c.bounds(id); ok && r != c.sent[xdg] {
-					c.sent[xdg] = r
-					c.remember(xdg, r)
-					c.schedule(xdg)
-					return [][]byte{message(xdg, 3, r.x, r.y, r.w, r.h), msg}
+				if r, ok := c.bounds(id); ok {
+					return append(c.setGeometry(xdg, r), msg)
 				}
 			}
 		}
@@ -467,13 +548,17 @@ func (c *conn) event(msg []byte) [][]byte {
 func (c *conn) forget(id uint32) {
 	switch c.iface[id] {
 	case ifSurface:
-		delete(c.destination, id)
+		delete(c.layer, id)
+		delete(c.pend, id)
+		delete(c.cached, id)
 		delete(c.xdgOf, id)
 	case ifXdgSurface:
 		delete(c.xdgOf, c.surfaceOf[id])
 		delete(c.surfaceOf, id)
 		delete(c.appWindow, id)
 		delete(c.sent, id)
+		delete(c.onServer, id)
+		delete(c.asked, id)
 		delete(c.appIDOf, id)
 		delete(c.want, id)
 		delete(c.pending, id)
@@ -485,12 +570,90 @@ func (c *conn) forget(id uint32) {
 	case ifToplevel:
 		delete(c.toplevelOf, id)
 	case ifSubsurface:
-		delete(c.subsurfaces, id)
-		delete(c.position, id)
+		c.dropSubsurface(id)
 	case ifViewport:
 		delete(c.viewportOf, id)
 	}
 	delete(c.iface, id)
+}
+
+// pendingOf returns the uncommitted state of a surface. Called with c.mu held.
+func (c *conn) pendingOf(surface uint32) *pendingState {
+	p := c.pend[surface]
+	if p == nil {
+		p = &pendingState{}
+		c.pend[surface] = p
+	}
+	return p
+}
+
+// commit applies a surface's double-buffered state the way the compositor
+// does: a synchronized subsurface's commit is cached until its parent
+// commits, and subsurface positions take effect on the parent's commit.
+// Called with c.mu held.
+func (c *conn) commit(surface uint32) {
+	p := c.pend[surface]
+	delete(c.pend, surface)
+	if sub, ok := c.subOf[surface]; ok && !c.desync[sub] {
+		if p != nil {
+			if c.cached[surface] == nil {
+				c.cached[surface] = &pendingState{}
+			}
+			c.cached[surface].merge(p)
+		}
+	} else {
+		l := c.layer[surface]
+		l.apply(c.cached[surface])
+		l.apply(p)
+		delete(c.cached, surface)
+		c.layer[surface] = l
+	}
+	for id, sub := range c.subsurfaces {
+		if sub.parent != surface {
+			continue
+		}
+		if pos, ok := c.posPending[id]; ok {
+			c.position[id] = pos
+			delete(c.posPending, id)
+		}
+		if !c.desync[id] {
+			if q := c.cached[sub.surface]; q != nil {
+				l := c.layer[sub.surface]
+				l.apply(q)
+				c.layer[sub.surface] = l
+				delete(c.cached, sub.surface)
+			}
+		}
+	}
+}
+
+func (c *conn) dropSubsurface(id uint32) {
+	if sub, ok := c.subsurfaces[id]; ok && c.subOf[sub.surface] == id {
+		delete(c.subOf, sub.surface)
+	}
+	delete(c.subsurfaces, id)
+	delete(c.position, id)
+	delete(c.posPending, id)
+	delete(c.desync, id)
+}
+
+// setGeometry records r as the app window's geometry and returns the
+// set_window_geometry to send, or nothing when the compositor already has
+// it: window geometry is double-buffered state that persists, and a
+// repeated one makes some compositors re-layout or re-configure the window.
+// Called with c.mu held.
+func (c *conn) setGeometry(xdg uint32, r rect) [][]byte {
+	c.sent[xdg] = r
+	if a := c.asked[xdg]; a != nil && near(Size{r.w, r.h}, a.want) {
+		a.honored = true
+	}
+	if old, ok := c.onServer[xdg]; ok && old == r {
+		return nil
+	}
+	c.onServer[xdg] = r
+	c.remember(xdg, r)
+	c.schedule(xdg)
+	return [][]byte{message(xdg, 3, r.x, r.y, r.w, r.h)}
 }
 
 // remember records a geometry sent for xdg. Called with c.mu held.
@@ -539,11 +702,56 @@ func (c *conn) fire(xdg uint32) {
 		return
 	}
 	c.pending[xdg] = false
-	c.mu.Unlock()
-	if abs(cur.w-want.W) <= sizeSlack && abs(cur.h-want.H) <= sizeSlack {
+	if !c.shouldAsk(xdg, Size{cur.w, cur.h}, want) {
+		c.mu.Unlock()
 		return
 	}
+	c.mu.Unlock()
 	c.resize(appID, Size{cur.w, cur.h}, want)
+}
+
+// shouldAsk decides whether to ask Android to resize the window from cur to
+// want, and records the request. Called with c.mu held.
+func (c *conn) shouldAsk(xdg uint32, cur, want Size) bool {
+	t := now()
+	a := c.asked[xdg]
+	if a != nil && !near(a.want, want) {
+		// The compositor wants something new: earlier refusals don't apply.
+		delete(c.asked, xdg)
+		a = nil
+	}
+	if near(cur, want) {
+		return false
+	}
+	if a != nil {
+		declined := !a.honored && t.Sub(a.last) < declineBackoff
+		looping := a.count >= maxRepeats && t.Sub(a.first) < repeatWindow
+		if declined || looping {
+			if !a.loggedSkipped {
+				a.loggedSkipped = true
+				log := slog.Debug
+				if debug {
+					log = slog.Info
+				}
+				log("wayland: not asking again for a size the app did not keep",
+					"app_id", c.appIDOf[xdg], "w", want.W, "h", want.H, "cur_w", cur.W, "cur_h", cur.H,
+					"declined", declined, "requests", a.count)
+			}
+			return false
+		}
+		if t.Sub(a.first) >= repeatWindow {
+			a.first, a.count = t, 0
+		}
+		a.count++
+		a.last, a.honored, a.loggedSkipped = t, false, false
+		return true
+	}
+	c.asked[xdg] = &ask{want: want, first: t, last: t, count: 1}
+	return true
+}
+
+func near(a, b Size) bool {
+	return abs(a.W-b.W) <= sizeSlack && abs(a.H-b.H) <= sizeSlack
 }
 
 func abs(v int32) int32 {
@@ -553,7 +761,8 @@ func abs(v int32) int32 {
 	return v
 }
 
-// bounds is the union of the layer subsurfaces of a window surface.
+// bounds is the union of the visible layer subsurfaces of a window surface,
+// in their committed state.
 func (c *conn) bounds(parent uint32) (rect, bool) {
 	var r rect
 	found := false
@@ -561,8 +770,10 @@ func (c *conn) bounds(parent uint32) (rect, bool) {
 		if sub.parent != parent {
 			continue
 		}
-		d, ok := c.destination[sub.surface]
-		if !ok || d.w <= 1 || d.h <= 1 {
+		// Hidden layers (no buffer) and layers without a size don't count.
+		l := c.layer[sub.surface]
+		d := l.dest
+		if !l.buffer || !l.hasDest || d.w <= 1 || d.h <= 1 {
 			continue
 		}
 		p := c.position[id]
