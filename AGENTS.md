@@ -57,7 +57,7 @@ VERSION=0.0.0-dev scripts/release.sh   # dist/: tarballs, deb, rpm, pkg.tar.zst,
 Changes that touch the container, units, binder, networking, the Wayland
 proxy or the session **must** pass the e2e suite, not just `go test`.
 
-VM (Arch Linux under QEMU/KVM inside podman; needs `/dev/kvm`):
+VM (Arch Linux under QEMU/KVM inside podman or Docker; needs `/dev/kvm`):
 
 ```sh
 test/e2e/vm.sh start          # boots the VM (container lapis-e2e-vm)
@@ -66,6 +66,10 @@ test/e2e/run.sh phase1        # one phase: phase1..phase5
 test/e2e/all.sh               # every phase; logs in test/e2e/work/phaseN.log
 test/e2e/vm.sh stop
 ```
+
+`E2E_ENGINE=docker|podman` picks the container engine (default: podman if
+installed, else docker). The first `start` builds the `lapis-vmhost` image,
+makes an SSH key and downloads the Arch cloud image into `test/e2e/work/`.
 
 GPU: `E2E_GPU=virgl test/e2e/vm.sh start` gives the VM a virtio-gpu backed
 by the host's render node (rebuild the `lapis-vmhost` image from
