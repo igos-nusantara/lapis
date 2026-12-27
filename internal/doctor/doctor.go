@@ -14,6 +14,7 @@ import (
 	"github.com/igos-nusantara/lapis/internal/drivers"
 	"github.com/igos-nusantara/lapis/internal/gpu"
 	"github.com/igos-nusantara/lapis/internal/images"
+	"github.com/igos-nusantara/lapis/internal/selinux"
 	"github.com/igos-nusantara/lapis/internal/sysutil"
 )
 
@@ -65,6 +66,10 @@ func Run(w io.Writer) bool {
 		add(check{name: "cgroup v2", detail: "unified hierarchy"})
 	} else {
 		add(check{name: "cgroup v2", level: warn, detail: "legacy/hybrid cgroups; freeze may not work"})
+	}
+
+	if c, show := selinuxCheck(); show {
+		add(c)
 	}
 
 	// Userspace tools
@@ -135,6 +140,41 @@ func Run(w io.Writer) bool {
 		}
 	}
 	return good
+}
+
+// selinuxCheck reports whether the loaded policy lets the container domain
+// use binder. Hosts without SELinux get no line.
+func selinuxCheck() (check, bool) {
+	if !selinux.Enabled() {
+		return check{}, false
+	}
+	return selinuxResult(selinux.Enforcing(), selinux.BinderAllowed), true
+}
+
+func selinuxResult(enforcing bool, allowed func(string) ([]string, error)) check {
+	c := check{name: "selinux"}
+	mode := "permissive"
+	if enforcing {
+		mode = "enforcing"
+	}
+	missing, err := allowed(selinux.DefaultDomain)
+	switch {
+	case err != nil:
+		c.level = warn
+		c.detail = mode + ", cannot check binder policy: " + err.Error()
+		c.hint = "run lapis doctor as root, or start the container once: it loads the policy module when needed"
+	case len(missing) == 0:
+		c.detail = mode + ", binder allowed for the container"
+	case !enforcing:
+		c.level = warn
+		c.detail = mode + ", binder would be denied (" + strings.Join(missing, ",") + ")"
+		c.hint = "sudo lapis install (or start the container) loads the " + selinux.ModuleName + " policy module"
+	default:
+		c.level = warn
+		c.detail = mode + ", binder denied (" + strings.Join(missing, ",") + "); Android will not boot"
+		c.hint = "sudo lapis install (or start the container) loads the " + selinux.ModuleName + " policy module"
+	}
+	return c
 }
 
 func envOr(k, def string) string {

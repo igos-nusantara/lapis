@@ -14,6 +14,7 @@ import (
 	"github.com/igos-nusantara/lapis/internal/paths"
 	"github.com/igos-nusantara/lapis/internal/props"
 	"github.com/igos-nusantara/lapis/internal/rootfs"
+	"github.com/igos-nusantara/lapis/internal/selinux"
 	"github.com/igos-nusantara/lapis/internal/sysutil"
 )
 
@@ -32,6 +33,7 @@ func Prepare() error {
 		return err
 	}
 	drivers.ProbeAshmem()
+	ensureSELinux()
 
 	host, err := props.DetectHost(cfg)
 	if err != nil {
@@ -55,6 +57,22 @@ func Prepare() error {
 	}
 	slog.Info("container prepared", "sdk", rootfs.SDKVersion(), "render", host.RenderNode)
 	return nil
+}
+
+// ensureSELinux loads lapis's policy module when SELinux denies binder to
+// this unit's domain, which the container inherits (issue #14). It runs on
+// every start so package installs and upgrades need no extra step. A
+// failure only warns: in permissive mode Android still boots.
+func ensureSELinux() {
+	loaded, err := selinux.Ensure("")
+	switch {
+	case err != nil && selinux.Enforcing():
+		slog.Error("SELinux will stop Android's service managers", "err", err)
+	case err != nil:
+		slog.Warn("SELinux binder check failed", "err", err)
+	case loaded:
+		slog.Info("loaded SELinux policy module for binder", "module", selinux.ModuleName)
+	}
 }
 
 // ExecFromSession is the ExecStart of the container unit.

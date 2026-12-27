@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/igos-nusantara/lapis/internal/paths"
+	"github.com/igos-nusantara/lapis/internal/selinux"
 	"github.com/igos-nusantara/lapis/internal/sysutil"
 )
 
@@ -203,6 +204,13 @@ func Install(prefix string) error {
 			return err
 		}
 	}
+	// The container unit also does this on start; doing it here surfaces
+	// a semodule failure to the person installing.
+	if loaded, err := selinux.Ensure(selinux.DefaultDomain); err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", err)
+	} else if loaded {
+		fmt.Println("loaded SELinux policy module", selinux.ModuleName, "(binder for the container)")
+	}
 	if err := sysutil.Run("systemctl", "daemon-reload"); err != nil {
 		return err
 	}
@@ -272,6 +280,9 @@ func Uninstall() error {
 		if err := os.Remove(filepath.Join(userDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
+	}
+	if err := selinux.Remove(); err != nil {
+		errs = append(errs, err)
 	}
 	_ = sysutil.Run("systemctl", "daemon-reload")
 	fmt.Println("units removed; images in", paths.WorkDir, "and user data were kept")
