@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -350,11 +349,20 @@ func app(args []string) error {
 		if len(args) != 2 {
 			return errors.New("usage: lapis app install <file.apk>")
 		}
-		path, err := filepath.Abs(args[1])
+		// Opened here, as the user: the root service only reads the file
+		// it is handed, and its /tmp is private.
+		// O_NONBLOCK: a FIFO must not hang here before it is rejected.
+		f, err := os.OpenFile(args[1], os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			return err
 		}
-		_, err = control.Call(api.Request{Op: api.OpInstall, Path: path})
+		defer f.Close()
+		if st, err := f.Stat(); err != nil {
+			return err
+		} else if !st.Mode().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", args[1])
+		}
+		_, err = control.CallWithFile(api.Request{Op: api.OpInstall}, f)
 		return err
 	case "uninstall":
 		if len(args) != 2 {

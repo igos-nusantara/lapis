@@ -4,10 +4,10 @@
 package control
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,14 +29,19 @@ import (
 )
 
 // Call sends one request to the control socket and waits for the answer.
-func Call(req api.Request) (*api.Response, error) {
+func Call(req api.Request) (*api.Response, error) { return CallWithFile(req, nil) }
+
+// CallWithFile is Call with an open file handed to the service along with
+// the request (OpInstall's APK). The service reads what the caller could
+// open, never a path the caller names.
+func CallWithFile(req api.Request, f *os.File) (*api.Response, error) {
 	conn, err := net.DialTimeout("unix", paths.ControlSocket, 5*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("lapis control service not reachable (is lapis-control.socket enabled?): %w", err)
 	}
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(3 * time.Minute))
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
+	if err := writeRequest(conn.(*net.UnixConn), req, f); err != nil {
 		return nil, err
 	}
 	var resp api.Response
@@ -67,11 +72,14 @@ func HandleStdio() error {
 	}
 	conn.SetDeadline(time.Now().Add(3 * time.Minute))
 
-	var req api.Request
-	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&req); err != nil {
+	req, file, err := readRequest(uc)
+	if err != nil {
 		return err
 	}
-	resp, err := handle(cred, req)
+	if file != nil {
+		defer file.Close()
+	}
+	resp, err := handle(cred, req, file)
 	if err != nil {
 		resp = &api.Response{Error: err.Error()}
 	} else {
@@ -100,7 +108,9 @@ var errFrozen = errors.New("Android is suspended (frozen); open an app or run `l
 
 var propName = regexp.MustCompile(`^[A-Za-z0-9_.\-:@]+$`)
 
-func handle(cred *unix.Ucred, req api.Request) (*api.Response, error) {
+// handle runs one request. file is the descriptor the client sent with
+// it, if any; only OpInstall uses one.
+func handle(cred *unix.Ucred, req api.Request, file *os.File) (*api.Response, error) {
 	if req.Op == api.OpStart {
 		return start(cred, req.Session)
 	}
@@ -170,7 +180,7 @@ func handle(cred *unix.Ucred, req api.Request) (*api.Response, error) {
 		}
 		return &api.Response{}, resizeTask(s, req)
 	case api.OpInstall:
-		return &api.Response{}, installAPK(s, cred, req.Path)
+		return &api.Response{}, installAPK(s, file)
 	case api.OpUninstall:
 		if !api.ValidPackage(req.Package) {
 			return nil, errors.New("invalid package name")
@@ -353,47 +363,21 @@ func showFullUI(s *api.Session) error {
 	return err
 }
 
-// openOwnedAPK opens an APK the caller may hand to Android: a regular file
-// it owns (root may pass any). The checks run on the opened file, so a
-// link swapped in between cannot point the root service elsewhere.
-func openOwnedAPK(path string, uid uint32) (*os.File, int64, error) {
-	if !filepath.IsAbs(path) || !strings.HasSuffix(path, ".apk") {
-		return nil, 0, errors.New("invalid APK path: an absolute path to an .apk file is needed")
-	}
-	// O_NONBLOCK: a FIFO must not hang the service before it is rejected.
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, 0, err
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
-		f.Close()
-		return nil, 0, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		f.Close()
-		return nil, 0, fmt.Errorf("%s is not a regular file", path)
-	}
-	if uid != 0 && st.Uid != uid {
-		f.Close()
-		return nil, 0, fmt.Errorf("%s is not owned by uid %d", path, uid)
-	}
-	return f, st.Size, nil
-}
-
 // installAPK installs or updates an app. The APK reaches PackageManager
-// on stdin, so nothing is copied into Android's storage.
-func installAPK(s *api.Session, cred *unix.Ucred, path string) error {
-	f, size, err := openOwnedAPK(path, cred.Uid)
+// on stdin, so nothing is copied into Android's storage. f is the file the
+// client opened: whoever could open it may install it. It is copied
+// through a pipe, so Android never holds the host descriptor, and read
+// from offset 0, whatever the client's offset is.
+func installAPK(s *api.Session, f *os.File) error {
+	size, err := checkAPK(f)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	cmd, err := container.Command(s, "/system/bin/cmd", "package", "install", "-r", "-S", strconv.FormatInt(size, 10))
 	if err != nil {
 		return err
 	}
-	cmd.Stdin = f
+	cmd.Stdin = io.NewSectionReader(f, 0, size)
 	out, err := cmd.CombinedOutput()
 	if result := strings.TrimSpace(string(out)); !strings.Contains(result, "Success") {
 		if result == "" && err != nil {
