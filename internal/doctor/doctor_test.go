@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/igos-nusantara/lapis/internal/gpu"
 )
 
 func TestSELinuxResult(t *testing.T) {
@@ -32,5 +34,15 @@ func TestSELinuxResult(t *testing.T) {
 		if c.level != ok && c.hint == "" {
 			t.Errorf("%s: warning without hint", tc.name)
 		}
+	}
+}
+
+func TestGPUSoftware(t *testing.T) {
+	c := gpuSoftware([]gpu.Skip{{Node: "/dev/dri/renderD128", Driver: "virtio_gpu", Reason: "virtio-gpu without 3D (virgl) acceleration"}})
+	if c.level != warn || !strings.Contains(c.detail, "software rendering") || !strings.Contains(c.detail, "renderD128") || c.hint == "" {
+		t.Errorf("virtio 2D: %+v", c)
+	}
+	if c := gpuSoftware(nil); c.level != warn || c.hint != "" {
+		t.Errorf("no node: %+v", c)
 	}
 }

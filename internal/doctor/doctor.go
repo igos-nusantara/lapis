@@ -96,15 +96,19 @@ func Run(w io.Writer) bool {
 		add(check{name: "config", level: fail, detail: err.Error()})
 		cfg = config.Default()
 	}
-	render, err := gpu.RenderNode(cfg.Container.DRMDevice)
+	sel, err := gpu.Select(cfg.Container.DRMDevice)
 	switch {
 	case err != nil:
 		add(check{name: "gpu", level: fail, detail: err.Error()})
-	case render == "":
-		add(check{name: "gpu", level: warn, detail: "no supported render node, software rendering (slow)"})
+	case sel.Node == "":
+		add(gpuSoftware(sel.Skipped))
+	case sel.Unverified != nil:
+		dev := filepath.Base(sel.Node)
+		add(check{name: "gpu", level: warn, detail: fmt.Sprintf("%s (%s), not verified: %v", sel.Node, gpu.KernelDriver(dev), sel.Unverified),
+			hint: "run lapis doctor as root to check it; a virtio-gpu without 3D falls back to software rendering"})
 	default:
-		dev := filepath.Base(render)
-		add(check{name: "gpu", detail: fmt.Sprintf("%s (%s, vulkan=%s)", render, gpu.KernelDriver(dev), gpu.VulkanDriver(dev))})
+		dev := filepath.Base(sel.Node)
+		add(check{name: "gpu", detail: fmt.Sprintf("%s (%s, vulkan=%s)", sel.Node, gpu.KernelDriver(dev), gpu.VulkanDriver(dev))})
 	}
 
 	// Session
@@ -195,6 +199,23 @@ func systemdVersion() int {
 	}
 	v, _ := strconv.Atoi(f[1])
 	return v
+}
+
+// gpuSoftware reports software rendering, naming the render nodes that were
+// passed over so a 2D-only virtio-gpu does not look like a missing GPU.
+func gpuSoftware(skipped []gpu.Skip) check {
+	if len(skipped) == 0 {
+		return check{name: "gpu", level: warn, detail: "no supported render node, software rendering (slow)"}
+	}
+	var why []string
+	hint := ""
+	for _, s := range skipped {
+		why = append(why, fmt.Sprintf("%s: %s", s.Node, s.Reason))
+		if s.Driver == "virtio_gpu" {
+			hint = "in a VM, enable virgl (e.g. QEMU -device virtio-vga-gl -display gtk,gl=on) for GPU rendering"
+		}
+	}
+	return check{name: "gpu", level: warn, detail: "software rendering (slow); skipped " + strings.Join(why, "; "), hint: hint}
 }
 
 func isSteamOS() bool {
